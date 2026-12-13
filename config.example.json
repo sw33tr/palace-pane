@@ -1,0 +1,4 @@
+{
+  "mcp_url": "http://127.0.0.1:8765/mcp",
+  "token_file": "~/.mempalace/server/token"
+}
