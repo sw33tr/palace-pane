@@ -13,6 +13,7 @@ Env:   PANE_PORT (8790), PANE_MCP_URL, PANE_TOKEN_FILE
 """
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -41,7 +42,7 @@ TOKEN_FILE = os.path.expanduser(os.environ.get("PANE_TOKEN_FILE") or _cfg.get("t
 READ_TOOLS = frozenset(
     "mempalace_" + n
     for n in (
-        "status", "get_taxonomy", "list_drawers", "get_drawer", "search",
+        "status", "get_taxonomy", "list_drawers", "get_drawer", "get_drawers", "search",
         "kg_stats", "kg_timeline", "kg_query", "list_tunnels",
         "event_list", "artifact_get",
     )
@@ -304,13 +305,279 @@ def api_events(q):
     return cached("events", 0 if q.get("fresh") else 20, build)
 
 
+# ---------- Drift: checks computed here from what the read tools return ----------
+
+SECRET_PATTERNS = [
+    ("Anthropic API key", r"sk-ant-[A-Za-z0-9_-]{20,}"),
+    ("OpenAI-style API key", r"\bsk-(?:proj-)?[A-Za-z0-9_-]{24,}"),
+    ("xAI API key", r"\bxai-[A-Za-z0-9]{24,}"),
+    ("GitHub token", r"\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{30,})"),
+    ("AWS access key id", r"\bAKIA[0-9A-Z]{16}\b"),
+    ("Google API key", r"\bAIza[0-9A-Za-z_-]{35}\b"),
+    ("Slack token", r"\bxox[abprs]-[A-Za-z0-9-]{12,}"),
+    ("Telegram bot token", r"\b\d{8,10}:[A-Za-z0-9_-]{35}\b"),
+    ("Tailscale key", r"\btskey-[a-z]+-[A-Za-z0-9-]{16,}"),
+    ("Private key block", r"-----BEGIN [A-Z ]*PRIVATE KEY-----"),
+    ("JSON web token", r"\beyJ[A-Za-z0-9_-]{12,}\.eyJ[A-Za-z0-9_-]{12,}\.[A-Za-z0-9_-]{8,}"),
+    ("Bearer token", r"\b[Bb]earer\s+[A-Za-z0-9._~+/-]{24,}=*"),
+    ("Assigned secret", r"(?i)\b(?:password|passwd|secret|token|api[_-]?key)\b\s*[:=]\s*[\"']?(?=[A-Za-z0-9+/_-]*\d)(?=[A-Za-z0-9+/_-]*[A-Za-z])[A-Za-z0-9+/_-]{20,}"),
+]
+SECRET_RX = [(name, re.compile(rx)) for name, rx in SECRET_PATTERNS]
+CATCH_ALL_ROOMS = {"general", "misc", "other", "unsorted", "uncategorized", "notes", "stuff", "inbox"}
+TEST_NAME = re.compile(r"(?i)(^|[^a-z])(test|tmp|temp|selftest|scratch|demo)([^a-z]|$)")
+
+
+def name_key(name, strip_prefix=""):
+    n = name.lower()
+    if strip_prefix and n.startswith(strip_prefix):
+        n = n[len(strip_prefix):]
+    return re.sub(r"[^a-z0-9]", "", n)
+
+
+def mask(value):
+    """Never send a matched secret to the browser: keep the first 4 characters and the length."""
+    return value[:4] + "…(" + str(len(value)) + " chars)"
+
+
+def snippet(text, start, end, hide=None):
+    a, b = max(0, start - 70), min(len(text), end + 70)
+    shown = text[a:start] + (hide if hide is not None else text[start:end]) + text[end:b]
+    return ("…" if a else "") + " ".join(shown.split()) + ("…" if b < len(text) else "")
+
+
+def all_drawers():
+    """Every drawer with full text: ids and labels from list_drawers, text from get_drawers (500 per call)."""
+    metas, offset = [], 0
+    while True:
+        page = mcp.call("mempalace_list_drawers", {"limit": 100, "offset": offset})
+        metas += page["drawers"]
+        offset += 100
+        if offset >= page.get("total", 0) or not page["drawers"] or offset > 100000:
+            break
+    text = {}
+    ids = [d["drawer_id"] for d in metas]
+    for i in range(0, len(ids), 500):
+        for r in mcp.call("mempalace_get_drawers", {"drawer_ids": ids[i:i + 500]}).get("results", []):
+            if r.get("drawer_id"):
+                text[r["drawer_id"]] = r.get("content") or ""
+    for d in metas:
+        d["content"] = text.get(d["drawer_id"], d.get("content_preview") or "")
+    return metas
+
+
+def check_recent(drawers, days=7):
+    cutoff = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()[:19]
+    groups = {}
+    for d in drawers:
+        m = d.get("metadata", {})
+        filed = (m.get("filed_at") or "")[:19]
+        if filed < cutoff:
+            continue
+        writer = m.get("added_by") or m.get("agent") or "unknown"
+        src = m.get("source_file") if m.get("source_file") not in (None, "", "?") else None
+        g = groups.setdefault((writer, d["wing"], d["room"], src), {"n": 0, "last": "", "id": None, "preview": ""})
+        g["n"] += 1
+        if filed >= g["last"]:
+            g.update(last=filed, id=d["drawer_id"], preview=" ".join(d["content"].split())[:160])
+    writers = {}
+    for (writer, wing, room, src), g in groups.items():
+        w = writers.setdefault(writer, {"writer": writer, "n": 0, "last": "", "items": []})
+        w["n"] += g["n"]
+        w["last"] = max(w["last"], g["last"])
+        w["items"].append({"wing": wing, "room": room, "source": src, "n": g["n"], "last": g["last"],
+                           "drawer_id": g["id"], "preview": g["preview"]})
+    out = sorted(writers.values(), key=lambda w: w["last"], reverse=True)
+    for w in out:
+        w["items"].sort(key=lambda i: i["last"], reverse=True)
+    return {"days": days, "writers": out, "count": sum(w["n"] for w in out)}
+
+
+def check_facts():
+    groups = {}
+    for g in api_facts({})["facts"]:
+        for f in ([g["current"]] if g["current"] else []) + g["history"]:
+            groups.setdefault((g["subject"], g["predicate"]), []).append(f)
+    conflicts, ended = [], []
+    for (s, p), fs in groups.items():
+        cur = [f for f in fs if f.get("current")]
+        values = sorted({f["object"] for f in cur})
+        if len(values) > 1:
+            conflicts.append({"subject": s, "predicate": p,
+                              "values": [{"object": f["object"], "since": f.get("valid_from")} for f in cur]})
+        elif not cur:
+            last = max(fs, key=lambda f: f.get("valid_to") or "")
+            ended.append({"subject": s, "predicate": p, "object": last["object"], "ended": last.get("valid_to")})
+    return {"conflicts": conflicts, "ended": ended, "count": len(conflicts) + len(ended)}
+
+
+def check_sources(drawers):
+    dirs = [os.path.expanduser(d) for d in _cfg.get("source_dirs", [])]
+    if not dirs:
+        return {"configured": False, "count": 0}
+    on_disk = {}
+    for d in dirs:
+        try:
+            for name in os.listdir(d):
+                p = os.path.join(d, name)
+                if os.path.isfile(p) and not name.startswith("."):
+                    on_disk.setdefault(name, []).append((p, os.stat(p).st_mtime))
+        except OSError:
+            continue
+    mined = {}
+    for d in drawers:
+        m = d.get("metadata", {})
+        if m.get("source_file") and m.get("source_mtime"):
+            g = mined.setdefault(m["source_file"], {"mtimes": set(), "n": 0, "wing": d["wing"], "room": d["room"], "id": d["drawer_id"]})
+            g["mtimes"].add(float(m["source_mtime"]))
+            g["n"] += 1
+    stamp = lambda t: datetime.fromtimestamp(t).strftime("%Y-%m-%d %H:%M")
+    changed, missing, mixed = [], [], []
+    for name, g in mined.items():
+        base = {"file": name, "wing": g["wing"], "room": g["room"], "drawers": g["n"], "drawer_id": g["id"]}
+        if len(g["mtimes"]) > 1:
+            mixed.append(dict(base, versions=len(g["mtimes"]), newest=stamp(max(g["mtimes"])), oldest=stamp(min(g["mtimes"]))))
+        cands = on_disk.get(name)
+        if not cands:
+            missing.append(base)
+            continue
+        if not any(abs(mt - s) < 2 for _, mt in cands for s in g["mtimes"]):
+            changed.append(dict(base, mined=stamp(max(g["mtimes"])), on_disk=stamp(max(mt for _, mt in cands))))
+    # A wing none of whose files are in the configured folders was mined from somewhere else: not "missing".
+    covered = {g["wing"] for n, g in mined.items() if n in on_disk}
+    missing = [m for m in missing if m["wing"] in covered]
+    unmined = [{"file": n, "on_disk": stamp(max(mt for _, mt in c))} for n, c in sorted(on_disk.items())
+               if n not in mined and n.endswith((".md", ".txt"))]
+    return {"configured": True, "changed": changed, "missing": missing, "mixed": mixed, "unmined": unmined,
+            "files_on_disk": len(on_disk), "files_mined": len(mined),
+            "count": len(changed) + len(missing) + len(mixed) + len(unmined)}
+
+
+def check_naming(drawers, taxonomy):
+    items = []
+    by_key = {}
+    for w in taxonomy:
+        by_key.setdefault(name_key(w, "wing_"), []).append(w)
+    for names in by_key.values():
+        if len(names) > 1:
+            items.append({"kind": "Wings with near-identical names", "what": " / ".join(sorted(names)),
+                          "detail": ", ".join(f"{n}: {sum(taxonomy[n].values())} drawers" for n in sorted(names)), "wing": sorted(names)[0]})
+    for w, rooms in taxonomy.items():
+        total = sum(rooms.values())
+        if TEST_NAME.search(w):
+            items.append({"kind": "Looks like a test leftover", "what": w, "detail": f"{total} drawers", "wing": w})
+        elif total <= 5:
+            items.append({"kind": "Very small wing", "what": w, "detail": f"{total} drawers", "wing": w})
+        rk = {}
+        for r in rooms:
+            rk.setdefault(name_key(r), []).append(r)
+        for names in rk.values():
+            if len(names) > 1:
+                items.append({"kind": "Rooms with near-identical names", "what": w + ": " + " / ".join(sorted(names)),
+                              "detail": ", ".join(f"{n}: {rooms[n]}" for n in sorted(names)), "wing": w, "room": sorted(names)[0]})
+        for r, n in rooms.items():
+            if name_key(r) in CATCH_ALL_ROOMS and n >= 25:
+                items.append({"kind": "Catch-all room", "what": f"{w} / {r}", "detail": f"{n} drawers filed without a topic", "wing": w, "room": r})
+        singles = sorted(r for r, n in rooms.items() if n == 1)
+        if len(singles) >= 3:
+            items.append({"kind": "Rooms holding a single drawer", "what": f"{w}: {len(singles)} rooms",
+                          "detail": ", ".join(singles[:12]) + ("…" if len(singles) > 12 else ""), "wing": w})
+    writers = {}
+    for d in drawers:
+        m = d.get("metadata", {})
+        name = m.get("added_by") or m.get("agent")
+        if name:
+            writers[name] = writers.get(name, 0) + 1
+    wk = {}
+    for name in writers:
+        wk.setdefault(name.lower().strip(), []).append(name)
+    for names in wk.values():
+        if len(names) > 1:
+            items.append({"kind": "One writer under several spellings", "what": " / ".join(sorted(names)),
+                          "detail": ", ".join(f"{n}: {writers[n]}" for n in sorted(names))})
+    return {"items": items, "writers": len(writers), "count": len(items)}
+
+
+def check_secrets(drawers):
+    hits = []
+    for d in drawers:
+        text = d["content"]
+        for name, rx in SECRET_RX:
+            m = rx.search(text)
+            if m:
+                hits.append({"drawer_id": d["drawer_id"], "wing": d["wing"], "room": d["room"], "kind": name,
+                             "where": snippet(text, m.start(), m.end(), hide="[" + mask(m.group(0)) + "]")})
+                break
+    return {"hits": hits, "count": len(hits), "patterns": len(SECRET_RX)}
+
+
+def check_scope(drawers):
+    rules = _cfg.get("scope_rules", [])
+    out = []
+    for rule in rules:
+        allowed = set(rule.get("wings", []))
+        try:
+            rxs = [re.compile(t, re.I) for t in rule.get("terms", [])]
+        except re.error as e:
+            out.append({"name": rule.get("name", "rule"), "error": "bad pattern: " + str(e), "hits": []})
+            continue
+        hits = []
+        for d in drawers:
+            if d["wing"] in allowed:
+                continue
+            for rx in rxs:
+                m = rx.search(d["content"])
+                if m:
+                    hits.append({"drawer_id": d["drawer_id"], "wing": d["wing"], "room": d["room"],
+                                 "where": snippet(d["content"], m.start(), m.end())})
+                    break
+        out.append({"name": rule.get("name", "rule"), "wings": sorted(allowed), "terms": len(rxs), "hits": hits})
+    return {"configured": bool(rules), "rules": out, "count": sum(len(r["hits"]) for r in out)}
+
+
+def api_drift(q):
+    def build():
+        t = time.time()
+        drawers = all_drawers()
+        taxonomy = mcp.call("mempalace_get_taxonomy")["taxonomy"]
+        return {
+            "recent": check_recent(drawers),
+            "facts": check_facts(),
+            "sources": check_sources(drawers),
+            "naming": check_naming(drawers, taxonomy),
+            "secrets": check_secrets(drawers),
+            "scope": check_scope(drawers),
+            "scanned": len(drawers),
+            "took_ms": int((time.time() - t) * 1000),
+            "as_of": datetime.now().strftime("%H:%M"),
+        }
+    return cached("drift", 0 if q.get("fresh") else 600, build)
+
+
+def api_similar(q):
+    """Near-duplicates of one drawer: one search by its own text, other sources only."""
+    d = mcp.call("mempalace_get_drawer", {"drawer_id": q.get("id")})
+    text = " ".join((d.get("content") or "").split())
+    src = (d.get("metadata") or {}).get("source_file")
+    r = mcp.call("mempalace_search", {"query": text[:250], "limit": 12})
+    out = []
+    for x in r.get("results", []):
+        if x.get("drawer_id") == d.get("drawer_id") or (src and x.get("source_file") == src):
+            continue
+        if (x.get("similarity") or 0) < 0.88:
+            continue
+        out.append({"drawer_id": x["drawer_id"], "wing": x.get("wing"), "room": x.get("room"),
+                    "source_file": x.get("source_file"), "similarity": x.get("similarity"),
+                    "filed_at": x.get("filed_at"), "text": (x.get("text") or "")[:300]})
+    return {"similar": out, "threshold": 0.88}
+
+
 def api_artifact(q):
     return mcp.call("mempalace_artifact_get", {"artifact_id": q.get("id")})
 
 
 ROUTES = {"/api/overview": api_overview, "/api/search": api_search, "/api/drawers": api_drawers,
           "/api/drawer": api_drawer, "/api/facts": api_facts, "/api/events": api_events,
-          "/api/artifact": api_artifact}
+          "/api/artifact": api_artifact, "/api/drift": api_drift, "/api/similar": api_similar}
 OK_HOSTS = {f"127.0.0.1:{PORT}", f"localhost:{PORT}"}
 
 

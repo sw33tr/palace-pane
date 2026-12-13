@@ -103,7 +103,12 @@ function h(tag, attrs, ...kids) {
 }
 async function api(path, params) {
   const qs = new URLSearchParams(Object.entries(params || {}).filter(([, v]) => v != null && v !== ""));
-  const r = await fetch(path + (qs.toString() ? "?" + qs : ""));
+  let r;
+  for (let attempt = 1; ; attempt++) {  // a just-started server can drop its first requests; retry quietly
+    try { r = await fetch(path + (qs.toString() ? "?" + qs : "")); if (r.status !== 502 || attempt >= 6) break; }
+    catch (e) { if (attempt >= 6) throw new Error("the pane's server did not answer"); }
+    await new Promise((ok) => setTimeout(ok, 2500));
+  }
   const j = await r.json();
   if (!r.ok) throw new Error(j.error || r.statusText);
   return j;
@@ -124,7 +129,7 @@ const empty = (msg) => h("div", { class: "empty" }, msg);
 const fail = (e) => h("div", { class: "empty" }, "Could not load: " + e.message);
 
 // ---------- state and routing ----------
-const TABS = [["search", "Search"], ["browse", "Browse"], ["facts", "Facts"], ["log", "Logstream"], ["health", "Health"]];
+const TABS = [["search", "Search"], ["drift", "Drift"], ["browse", "Browse"], ["facts", "Facts"], ["log", "Logstream"], ["health", "Health"]];
 let overview = null;
 function route() {
   const [tab, ...rest] = decodeURIComponent(location.hash.slice(1) || "search").split("/");
@@ -173,6 +178,18 @@ async function openDrawer(id, path) {
           h("span", { class: "rank" }, s.index == null ? "" : s.index + 1),
           h("div", { class: "body" }, s.drawer_id === d.drawer_id ? h("b", {}, s.preview) : s.preview)))));
     }
+    const dupBox = h("div", {});
+    const dupBtn = h("button", { onclick: async () => {
+      dupBtn.disabled = true; dupBox.replaceChildren(empty("Searching…"));
+      try {
+        const r = await api("/api/similar", { id: d.drawer_id });
+        dupBox.replaceChildren(r.similar.length ? h("div", { class: "card" }, r.similar.map((s) => h("div", { class: "item", onclick: () => openDrawer(s.drawer_id) },
+          h("div", { class: "body" }, h("div", { class: "snip" }, s.text), h("div", { class: "meta" }, h("span", {}, s.wing + " / " + s.room), s.source_file && s.source_file !== "?" ? h("span", { class: "k" }, s.source_file) : null, h("span", {}, (s.filed_at || "").slice(0, 10)))),
+          h("div", { class: "side" }, "similarity " + s.similarity.toFixed(2)))))
+          : empty("Nothing from another source is this close (similarity " + r.threshold + " or more)."));
+      } catch (e) { dupBox.replaceChildren(fail(e)); }
+    } }, "Find near-duplicates");
+    kids.push(h("h3", {}, "Says the same elsewhere?"), dupBtn, dupBox);
     $("pbody").replaceChildren(...kids);
   } catch (e) { $("pbody").replaceChildren(fail(e)); }
 }
@@ -237,6 +254,80 @@ async function viewSearch(args) {
     };
     draw();
   } catch (e) { out.replaceChildren(fail(e)); }
+}
+
+// ---------- Drift ----------
+async function viewDrift(args) {
+  const out = h("div", {}, h("div", { class: "card" }, empty("Scanning every drawer… (a few seconds)")));
+  $("main").replaceChildren(out);
+  let d;
+  try { d = await api("/api/drift", args[0] === "fresh" ? { fresh: 1 } : null); } catch (e) { return out.replaceChildren(h("div", { class: "card" }, fail(e))); }
+  const more = (rows, n, make) => {  // show the first n rows, the rest on request
+    const box = h("div", {});
+    const draw = (all) => box.replaceChildren(...(all ? rows : rows.slice(0, n)).map(make),
+      ...(!all && rows.length > n ? [h("div", { class: "item", style: "color:var(--acc)", onclick: () => draw(true) }, "Show all " + rows.length)] : []));
+    draw(false);
+    return box;
+  };
+  const hit = (x, extra) => h("div", { class: "item", onclick: x.drawer_id ? () => openDrawer(x.drawer_id) : x.wing ? () => go("browse", x.wing, x.room || "") : null, style: x.drawer_id || x.wing ? "" : "cursor:default" },
+    h("div", { class: "body" }, extra));
+  const sections = [];
+  const section = (id, title, count, note, body, neutral) => sections.push({ id, title, count, neutral,
+    el: h("div", { class: "card", id: "drift-" + id, style: "margin-bottom:12px;scroll-margin-top:60px" },
+      h("div", { class: "pad", style: "border-bottom:1px solid var(--line)" }, h("b", {}, title), " ",
+        neutral ? h("span", { class: "pill" }, fmtN(count)) : count ? h("span", { class: "pill warn" }, "⚠ " + fmtN(count) + " to review") : h("span", { class: "pill ok" }, "✓ nothing found"),
+        h("div", { style: "color:var(--dim);font-size:12.5px;margin-top:3px" }, note)), body) });
+
+  // 1 recent writes
+  const r = d.recent;
+  section("recent", "Written in the last " + r.days + " days", r.count, "What each writer added, newest first. Read this to catch something saved that should not count as truth.",
+    r.writers.length ? h("div", {}, r.writers.map((w) => h("div", {},
+      h("div", { style: "padding:8px 12px;background:var(--bg);border-bottom:1px solid var(--line);font-size:12.5px" }, h("b", {}, w.writer), "  " + fmtN(w.n) + " drawers, last " + ago(w.last + "Z")),
+      more(w.items, 5, (i) => hit(i, [h("div", { class: "snip", style: "-webkit-line-clamp:2" }, i.preview),
+        h("div", { class: "meta" }, h("span", {}, i.wing + " / " + i.room), i.source ? h("span", { class: "k" }, i.source) : null, h("span", {}, i.n + (i.n > 1 ? " drawers" : " drawer")), h("span", {}, ago(i.last + "Z")))]))))) : empty("Nothing was written."), true);
+
+  // 2 facts
+  const f = d.facts;
+  section("facts", "Facts that disagree", f.count, "A subject and relation with two different values both marked current, or whose last value ended with no replacement.",
+    f.count ? h("div", {}, f.conflicts.map((c) => hit({}, [h("b", {}, c.subject + " · " + c.predicate.replace(/_/g, " ")), h("div", { class: "meta" }, c.values.map((v) => h("span", {}, v.object + " (since " + (v.since || "?").slice(0, 10) + ")")))])),
+      f.ended.map((c) => hit({}, [h("b", {}, c.subject + " · " + c.predicate.replace(/_/g, " ")), h("div", { class: "meta" }, h("span", {}, "was: " + c.object), h("span", {}, "ended " + (c.ended || "?").slice(0, 10) + ", no value since"))]))) : null);
+
+  // 3 sources
+  const s = d.sources;
+  if (!s.configured) section("sources", "Notes changed after they were mined", 0, "Not set up: list the folders your notes are mined from under source_dirs in config.json.", null, true);
+  else {
+    const grp = (label, rows, make) => rows.length ? h("div", {}, h("div", { style: "padding:8px 12px;background:var(--bg);border-bottom:1px solid var(--line);font-size:12.5px" }, h("b", {}, label), "  " + rows.length), more(rows, 6, make)) : null;
+    const where = (x) => h("span", {}, x.wing + " / " + x.room);
+    section("sources", "Notes out of step with their source file", s.count, "Compares " + fmtN(s.files_mined) + " mined files with " + fmtN(s.files_on_disk) + " files in the configured source folders.",
+      s.count ? h("div", {},
+        grp("File edited since it was mined: memory holds the old text", s.changed, (x) => hit(x, [h("b", { class: "k" }, x.file), h("div", { class: "meta" }, where(x), h("span", {}, "mined " + x.mined), h("span", {}, "file now " + x.on_disk))])),
+        grp("Memory holds pieces of more than one version of the file", s.mixed, (x) => hit(x, [h("b", { class: "k" }, x.file), h("div", { class: "meta" }, where(x), h("span", {}, x.drawers + " drawers from " + x.versions + " versions"), h("span", {}, x.oldest + " → " + x.newest))])),
+        grp("File no longer exists: memory still holds it", s.missing, (x) => hit(x, [h("b", { class: "k" }, x.file), h("div", { class: "meta" }, where(x), h("span", {}, x.drawers + " drawers"))])),
+        grp("File exists but was never mined", s.unmined, (x) => hit({}, [h("b", { class: "k" }, x.file), h("div", { class: "meta" }, h("span", {}, "file dated " + x.on_disk))]))) : null);
+  }
+
+  // 4 naming
+  const n = d.naming;
+  section("naming", "Naming and filing", n.count, "Names that drifted apart, leftovers, and rooms used as a dumping ground. " + n.writers + " distinct writer names in the palace.",
+    n.count ? more(n.items, 12, (i) => hit(i, [h("div", {}, h("span", { class: "pill" }, i.kind), " ", h("b", {}, i.what)), h("div", { class: "meta" }, h("span", {}, i.detail))])) : null);
+
+  // 5 secrets
+  const x = d.secrets;
+  section("secrets", "Secrets stored in memory", x.count, "Scans every drawer for " + x.patterns + " key and token shapes. Every agent with palace access can read every drawer. Matches are masked here.",
+    x.count ? more(x.hits, 10, (i) => hit(i, [h("div", {}, h("span", { class: "pill bad" }, i.kind), " ", h("span", {}, i.wing + " / " + i.room)), h("div", { class: "meta" }, h("span", { class: "k" }, i.where))])) : null);
+
+  // 6 scope
+  const sc = d.scope;
+  if (!sc.configured) section("scope", "Content outside its wing", 0, "Not set up: add scope_rules to config.json (terms that should only appear in named wings).", null, true);
+  else for (const [k, rule] of sc.rules.entries()) section("scope" + k, rule.name, rule.hits.length, rule.error || "Drawers outside " + rule.wings.join(", ") + " that match one of " + rule.terms + " terms. Matches on a word, so expect some false alarms.",
+    rule.hits.length ? more(rule.hits, 10, (i) => hit(i, [h("div", { class: "snip", style: "-webkit-line-clamp:2" }, i.where), h("div", { class: "meta" }, h("span", {}, i.wing + " / " + i.room))])) : null);
+
+  out.replaceChildren(
+    h("div", { class: "row" },
+      sections.map((sec) => h("button", { onclick: () => $("drift-" + sec.id).scrollIntoView({ behavior: "smooth" }) }, sec.neutral ? "" : sec.count ? "⚠ " : "✓ ", sec.title, " ", h("strong", {}, fmtN(sec.count)))),
+      h("span", { style: "margin-left:auto;color:var(--dim);font-size:12.5px" }, fmtN(d.scanned) + " drawers scanned in " + (d.took_ms / 1000).toFixed(1) + " s, as of " + d.as_of),
+      h("button", { title: "Scan again", onclick: () => viewDrift(["fresh"]) }, "⟳")),
+    ...sections.map((sec) => sec.el));
 }
 
 // ---------- Browse ----------
@@ -377,7 +468,7 @@ function viewHealth() {
 function render() {
   renderNav();
   const { tab, args } = route();
-  ({ search: viewSearch, browse: viewBrowse, facts: viewFacts, log: viewLog, health: viewHealth })[tab](args);
+  ({ search: viewSearch, drift: viewDrift, browse: viewBrowse, facts: viewFacts, log: viewLog, health: viewHealth })[tab](args);
 }
 window.addEventListener("hashchange", () => { closePanel(); render(); });
 document.addEventListener("keydown", (e) => {

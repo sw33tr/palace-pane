@@ -17,6 +17,7 @@ Then open http://127.0.0.1:8790.
 | View | Question it answers |
 |---|---|
 | Search | What does the memory know about X, and why did it rank this way? (meaning-only vs meaning + keywords, with scores) |
+| Drift | Has memory drifted from reality? Recent writes per writer, facts that disagree, notes out of step with their source file, naming and filing problems, secrets stored by accident, content outside its wing. |
 | Browse | What is in this wing or room? The drawer panel shows full text, details and the other chunks of the same source. |
 | Facts | What is true now, and what was true before? (knowledge graph with superseded values) |
 | Logstream | Which tasks between agents are open, stuck or done? Events grouped into threads, open loops first, artifacts readable. |
@@ -37,6 +38,8 @@ Then open http://127.0.0.1:8790.
 |---|---|---|
 | `mcp_url` | `PANE_MCP_URL` | `http://127.0.0.1:8765/mcp` |
 | `token_file` | `PANE_TOKEN_FILE` | `~/.mempalace/server/token` |
+| `source_dirs` | | none: folders your notes are mined from, for the source-file check |
+| `scope_rules` | | none: `[{"name", "wings": [...], "terms": [regex, ...]}]`, terms that should only appear in the named wings |
 | port | `PANE_PORT` | `8790` |
 
 ## Not built on purpose

@@ -1,4 +1,19 @@
 {
   "mcp_url": "http://127.0.0.1:8765/mcp",
-  "token_file": "~/.mempalace/server/token"
+  "token_file": "~/.mempalace/server/token",
+  "source_dirs": [
+    "~/notes-that-get-mined"
+  ],
+  "scope_rules": [
+    {
+      "name": "Client data outside its wing",
+      "wings": [
+        "client_a"
+      ],
+      "terms": [
+        "\\bclient a\\b",
+        "invoice no\\."
+      ]
+    }
+  ]
 }
